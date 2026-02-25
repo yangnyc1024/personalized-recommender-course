@@ -7,12 +7,21 @@ from recsys.config import settings
 
 
 class QueryTowerFactory:
+    """
+    Query Tower 工厂类
+    负责根据数据集构建用户侧塔（User Tower）
+    """
     def __init__(self, dataset: "TwoTowerDataset") -> None:
         self._dataset = dataset
 
     def build(
         self, embed_dim: int = settings.TWO_TOWER_MODEL_EMBEDDING_SIZE
     ) -> "QueryTower":
+        """
+        构建 QueryTower 模型
+
+        :param embed_dim: embedding 维度
+        """
         return QueryTower(
             user_ids=self._dataset.properties["user_ids"],
             emb_dim=embed_dim,
@@ -20,6 +29,17 @@ class QueryTowerFactory:
 
 
 class QueryTower(tf.keras.Model):
+    """
+    用户侧塔（User Tower）
+
+    输入特征：
+    - customer_id (categorical → embedding)
+    - age (numerical → normalization)
+    - month_sin, month_cos (时间周期特征)
+
+    输出：
+    - 用户 embedding 向量
+    """
     def __init__(self, user_ids: list, emb_dim: int) -> None:
         super().__init__()
 
@@ -35,7 +55,11 @@ class QueryTower(tf.keras.Model):
         )
 
         self.normalized_age = Normalization(axis=None)
+        # ========== 年龄归一化层 ==========
+        # 需要在训练前调用 adapt() 学习均值和方差
 
+        # ========== 前馈神经网络 ==========
+        # 用于融合 embedding + 数值特征
         self.fnn = tf.keras.Sequential(
             [
                 tf.keras.layers.Dense(emb_dim, activation="relu"),
@@ -44,9 +68,23 @@ class QueryTower(tf.keras.Model):
         )
 
     def call(self, inputs):
+        """
+        前向传播
+
+        :param inputs: dict
+            {
+                "customer_id": ...,
+                "age": ...,
+                "month_sin": ...,
+                "month_cos": ...
+            }
+        """
+        # 拼接所有特征
         concatenated_inputs = tf.concat(
             [
+                # 用户 embedding
                 self.user_embedding(inputs["customer_id"]),
+                # 数值特征 reshape 成 (batch_size, 1)
                 tf.reshape(self.normalized_age(inputs["age"]), (-1, 1)),
                 tf.reshape(inputs["month_sin"], (-1, 1)),
                 tf.reshape(inputs["month_cos"], (-1, 1)),
@@ -60,12 +98,18 @@ class QueryTower(tf.keras.Model):
 
 
 class ItemTowerFactory:
+    """
+    Item Tower 工厂类
+    """
     def __init__(self, dataset: "TwoTowerDataset") -> None:
         self._dataset = dataset
 
     def build(
         self, embed_dim: int = settings.TWO_TOWER_MODEL_EMBEDDING_SIZE
     ) -> "ItemTower":
+        """
+        构建 ItemTower
+        """
         return ItemTower(
             item_ids=self._dataset.properties["item_ids"],
             garment_groups=self._dataset.properties["garment_groups"],
@@ -75,6 +119,17 @@ class ItemTowerFactory:
 
 
 class ItemTower(tf.keras.Model):
+    """
+    物品侧塔（Item Tower）
+
+    输入特征：
+    - article_id (embedding)
+    - garment_group_name (one-hot)
+    - index_group_name (one-hot)
+
+    输出：
+    - item embedding 向量
+    """
     def __init__(
         self,
         item_ids: list,
@@ -86,7 +141,7 @@ class ItemTower(tf.keras.Model):
 
         self.garment_groups = garment_groups
         self.index_groups = index_groups
-
+        # ========== 商品ID embedding ==========
         self.item_embedding = tf.keras.Sequential(
             [
                 StringLookup(vocabulary=item_ids, mask_token=None),
@@ -98,6 +153,7 @@ class ItemTower(tf.keras.Model):
             ]
         )
         # Converts strings into integer indices (scikit-learn LabelEncoder analog)
+        # 类似 sklearn LabelEncoder
         self.garment_group_tokenizer = StringLookup(
             vocabulary=garment_groups,
             mask_token=None,
@@ -106,7 +162,7 @@ class ItemTower(tf.keras.Model):
             vocabulary=index_groups,
             mask_token=None,
         )
-
+        # ========== 特征融合 MLP ==========
         self.fnn = tf.keras.Sequential(
             [
                 tf.keras.layers.Dense(emb_dim, activation="relu"),
@@ -115,16 +171,17 @@ class ItemTower(tf.keras.Model):
         )
 
     def call(self, inputs):
+        # one-hot 编码 garment group
         garment_group_embedding = tf.one_hot(
             self.garment_group_tokenizer(inputs["garment_group_name"]),
             len(self.garment_groups),
         )
-
+        # one-hot 编码 garment group
         index_group_embedding = tf.one_hot(
             self.index_group_tokenizer(inputs["index_group_name"]),
             len(self.index_groups),
         )
-
+        # 拼接所有特征
         concatenated_inputs = tf.concat(
             [
                 self.item_embedding(inputs["article_id"]),
@@ -140,6 +197,9 @@ class ItemTower(tf.keras.Model):
 
 
 class TwoTowerFactory:
+    """
+    构建完整 Two-Tower Retrieval 模型
+    """
     def __init__(self, dataset: "TwoTowerDataset") -> None:
         self._dataset = dataset
 
@@ -149,6 +209,9 @@ class TwoTowerFactory:
         item_model: ItemTower,
         batch_size: int = settings.TWO_TOWER_MODEL_BATCH_SIZE,
     ) -> "TwoTowerModel":
+        """
+        创建 TwoTowerModel
+        """
         item_ds = self._dataset.get_items_subset()
 
         return TwoTowerModel(
@@ -160,6 +223,13 @@ class TwoTowerFactory:
 
 
 class TwoTowerModel(tf.keras.Model):
+    """
+    Two-Tower 推荐模型
+
+    训练目标：
+    - 使用 TFRS Retrieval Task
+    - 优化 user embedding 与 item embedding 的相似度
+    """
     def __init__(
         self,
         query_model: QueryTower,
@@ -170,6 +240,9 @@ class TwoTowerModel(tf.keras.Model):
         super().__init__()
         self.query_model = query_model
         self.item_model = item_model
+
+        # Retrieval 任务
+        # FactorizedTopK 用于计算 top-k recall 等指标
         self.task = tfrs.tasks.Retrieval(
             metrics=tfrs.metrics.FactorizedTopK(
                 candidates=item_ds.batch(batch_size).map(self.item_model)
